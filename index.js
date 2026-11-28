@@ -1,47 +1,19 @@
 /**
- * Omni API Tracker for SillyTavern (v1.6.0 自由悬浮胶囊与全域向量版)
+ * Omni API Tracker for SillyTavern (v1.6.1 流式工具调用/思考全量统计 + TTS事件桥接版)
  * 以模型资产为中心（Model-First），支持可拖拽悬浮胶囊、全域向量/重排统计 + 冒险者公会手账
  * 
  * @author ymf2317-tech & @黎吧啦
- * @version 1.6.0
+ * @version 1.6.1
  */
 
-import { eventSource, event_types, saveSettingsDebounced } from '../../../../script.js';
+import { saveSettingsDebounced } from '../../../../script.js';
 import { extension_settings } from '../../../extensions.js';
 
 const EXTENSION_NAME = 'st-omni-api-tracker';
 const LEGACY_USAGE_KEY = 'st_usage_tracker_local';
 const HEARTBEAT_INTERVAL = 15000; // 15秒活跃心跳
-
-// --- 顶层状态机哨兵（捕获酒馆官方生成生命周期）---
-let currentGenerationState = {
-    isGenerating: false,
-    type: null,
-    startTime: 0,
-};
-
-if (typeof eventSource !== 'undefined' && typeof event_types !== 'undefined') {
-    try {
-        eventSource.on(event_types.GENERATION_STARTED, (type, params, dryRun) => {
-            if (dryRun) return;
-            currentGenerationState.isGenerating = true;
-            currentGenerationState.type = (typeof type === 'string') ? type.toLowerCase() : 'normal';
-            currentGenerationState.startTime = Date.now();
-        });
-
-        eventSource.on(event_types.GENERATION_STOPPED, () => {
-            currentGenerationState.isGenerating = false;
-            currentGenerationState.type = null;
-        });
-
-        eventSource.on(event_types.MESSAGE_RECEIVED, () => {
-            currentGenerationState.isGenerating = false;
-            currentGenerationState.type = null;
-        });
-    } catch (e) {
-        console.warn('[OmniTracker] Event listener init warn:', e);
-    }
-}
+const HEARTBEAT_SAVE_EVERY = 4;   // 每 60 秒落盘一次 settings.json，减轻全量回写压力
+let heartbeatTickCount = 0;
 
 // --- RPG 冒险者等级与成就配置 ---
 const RPG_CONFIG = {
@@ -122,7 +94,35 @@ const defaultSettings = {
 let settings = null;
 
 function getTodayDateString() {
-    return new Date().toISOString().slice(0, 10);
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+}
+
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+    }[ch]));
+}
+
+function isTtsModelName(modelName) {
+    const ml = String(modelName || '').toLowerCase();
+    return ml.includes('tts') || ml.includes('voice') || ml.includes('speech');
+}
+
+function isVectorModelEntry(modelName, modelObj) {
+    const ml = String(modelName || '').toLowerCase();
+    return !!(modelObj?.byCategory?.vectors) ||
+        ml.includes('embed') ||
+        ml.includes('rerank') ||
+        ml.includes('bge') ||
+        ml.includes('vector');
 }
 
 function loadSettings() {
@@ -209,16 +209,8 @@ function cleanHistoricalWaterData() {
 
     // 1. 扫描并清除无任何输出且非向量/TTS的纯假模型
     for (const [m, v] of Object.entries(bm)) {
-        const ml = m.toLowerCase();
-        if (m === 'Unknown' || ml.includes('tts') || ml.includes('mimo')) continue;
-
-        // 保护向量模型：向量模型天生无 completion_tokens
-        const isVectorModel = v.byCategory?.vectors ||
-            ml.includes('embed') ||
-            ml.includes('rerank') ||
-            ml.includes('bge') ||
-            ml.includes('vector');
-        if (isVectorModel) continue;
+        if (m === 'Unknown' || isTtsModelName(m)) continue;
+        if (isVectorModelEntry(m, v)) continue;
 
         const c = v.completion_tokens || 0;
         const p = v.prompt_tokens || 0;
@@ -231,8 +223,7 @@ function cleanHistoricalWaterData() {
 
     // 2. 校准被正则修剪严重注水的真实文本模型（输入输出比畸形 > 60:1）
     for (const [m, v] of Object.entries(bm)) {
-        const ml = m.toLowerCase();
-        if (ml.includes('tts') || ml.includes('mimo') || ml.includes('embed') || ml.includes('rerank') || ml.includes('bge') || v.byCategory?.vectors) continue;
+        if (isTtsModelName(m) || isVectorModelEntry(m, v)) continue;
         const c = v.completion_tokens || 0;
         const p = v.prompt_tokens || 0;
 
@@ -276,7 +267,7 @@ function cleanHistoricalWaterData() {
         requests: totReq,
     };
 
-    // 5. 重新分配 byCategory
+    // 5. 重新分配 byCategory（优先按各模型真实的 byCategory 精确聚合）
     for (const catKey of Object.keys(settings.byCategory)) {
         settings.byCategory[catKey].prompt_tokens = 0;
         settings.byCategory[catKey].completion_tokens = 0;
@@ -285,15 +276,23 @@ function cleanHistoricalWaterData() {
     }
 
     for (const [m, v] of Object.entries(bm)) {
-        const ml = m.toLowerCase();
-        const isTTS = ml.includes('tts') || ml.includes('mimo');
-        const isVec = ml.includes('embed') || ml.includes('rerank') || ml.includes('bge') || v.byCategory?.vectors;
-        const catKey = isTTS ? 'tts' : (isVec ? 'vectors' : 'chat');
-        const target = settings.byCategory[catKey];
-        target.prompt_tokens += (v.prompt_tokens || 0);
-        target.completion_tokens += (v.completion_tokens || 0);
-        target.total_tokens += (v.total_tokens || 0);
-        target.requests += (v.requests || 0);
+        const subCats = v.byCategory && Object.keys(v.byCategory).length > 0 ? Object.entries(v.byCategory) : null;
+        if (subCats) {
+            for (const [ck, cv] of subCats) {
+                const target = settings.byCategory[ck] || settings.byCategory.scripts;
+                target.prompt_tokens += (cv.prompt_tokens || 0);
+                target.completion_tokens += (cv.completion_tokens || 0);
+                target.total_tokens += (cv.total_tokens || 0);
+                target.requests += (cv.requests || 0);
+            }
+        } else {
+            const catKey = isTtsModelName(m) ? 'tts' : (isVectorModelEntry(m, v) ? 'vectors' : 'chat');
+            const target = settings.byCategory[catKey];
+            target.prompt_tokens += (v.prompt_tokens || 0);
+            target.completion_tokens += (v.completion_tokens || 0);
+            target.total_tokens += (v.total_tokens || 0);
+            target.requests += (v.requests || 0);
+        }
     }
 
     if (settings.today) {
@@ -367,7 +366,11 @@ function addActiveDuration(ms) {
         localStorage.setItem(LEGACY_USAGE_KEY, JSON.stringify(settings.activeTime.daily));
     } catch (_) {}
 
-    safeSaveSettings();
+    heartbeatTickCount += 1;
+    if (heartbeatTickCount >= HEARTBEAT_SAVE_EVERY) {
+        heartbeatTickCount = 0;
+        safeSaveSettings();
+    }
     updateTopBarUI();
 }
 
@@ -436,53 +439,198 @@ function extractModelName(obj, url) {
 
 /**
  * 统一 Token 用量解析（兼容 OpenAI/Claude/Gemini/Ollama/Cohere/BGE）
+ * 分别返回 promptHit 与 completionHit，避免"只命中输入却跳过输出估算兜底"
  */
 function applyUsageFrom(trackerItem, usageObj) {
-    if (!usageObj || typeof usageObj !== 'object') return false;
+    const res = { promptHit: false, completionHit: false };
+    if (!usageObj || typeof usageObj !== 'object') return res;
 
     const pIn = usageObj.prompt_tokens ?? usageObj.input_tokens ?? usageObj.promptTokenCount ?? usageObj.prompt_token_count ?? usageObj.prompt_eval_count;
     const cOut = usageObj.completion_tokens ?? usageObj.output_tokens ?? usageObj.candidatesTokenCount ?? usageObj.candidates_token_count ?? usageObj.eval_count;
     const tot = usageObj.total_tokens ?? usageObj.totalTokenCount ?? usageObj.total_token_count;
 
-    let hit = false;
-    if (typeof pIn === 'number' && pIn > 0) { trackerItem.prompt_tokens = pIn; hit = true; }
-    if (typeof cOut === 'number' && cOut > 0) { trackerItem.completion_tokens = cOut; hit = true; }
-    // 向量/重排通常只有 total_tokens 且无 completion，直接归入 prompt_tokens
-    if (!hit && typeof tot === 'number' && tot > 0) {
-        trackerItem.prompt_tokens = tot;
-        hit = true;
+    if (typeof pIn === 'number' && pIn > 0) {
+        trackerItem.prompt_tokens = pIn;
+        res.promptHit = true;
     }
-    return hit;
+    if (typeof cOut === 'number' && cOut > 0) {
+        trackerItem.completion_tokens = cOut;
+        res.completionHit = true;
+    }
+    if (res.promptHit && !res.completionHit && trackerItem.category !== 'vectors' && typeof tot === 'number' && tot > pIn) {
+        trackerItem.completion_tokens = tot - pIn;
+        res.completionHit = true;
+    }
+    // 向量/重排通常只有 total_tokens 且无 completion，直接归入 prompt_tokens
+    if (!res.promptHit && !res.completionHit && typeof tot === 'number' && tot > 0) {
+        trackerItem.prompt_tokens = tot;
+        res.promptHit = true;
+    }
+    return res;
 }
 
 /**
- * 统一提取输出文本
+ * 合并流式 usage 字段（只接受正数，防止末尾空壳 {} 覆盖有效统计）
+ */
+function mergeUsageObject(target, src) {
+    if (!src || typeof src !== 'object') return target;
+    const out = target || {};
+    for (const [k, v] of Object.entries(src)) {
+        if (typeof v === 'number' && v > 0) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+/**
+ * 提取请求体 messages[].content（兼容纯文本与多模态数组）
+ */
+function extractMessageContentText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        let out = '';
+        for (const part of content) {
+            if (typeof part === 'string') out += part + '\n';
+            else if (typeof part?.text === 'string') out += part.text + '\n';
+            else if (typeof part?.content === 'string') out += part.content + '\n';
+        }
+        return out;
+    }
+    return '';
+}
+
+/**
+ * 提取 OpenAI / 兼容协议的 tool_calls 文本（含函数名与流式/完整参数）
+ */
+function extractToolCallsText(toolCalls) {
+    if (!Array.isArray(toolCalls)) return '';
+    let out = '';
+    for (const tc of toolCalls) {
+        if (!tc || typeof tc !== 'object') continue;
+        if (typeof tc.function?.name === 'string') out += tc.function.name;
+        if (typeof tc.function?.arguments === 'string') out += tc.function.arguments;
+        else if (tc.function?.arguments && typeof tc.function.arguments === 'object') {
+            try { out += JSON.stringify(tc.function.arguments); } catch (_) {}
+        }
+        if (typeof tc.name === 'string') out += tc.name;
+        if (typeof tc.arguments === 'string') out += tc.arguments;
+    }
+    return out;
+}
+
+/**
+ * 统一提取非流式输出文本（合并正文 + 思考链 + 工具调用参数）
  */
 function extractOutputText(data) {
     if (!data || typeof data !== 'object') return '';
+    const pieces = [];
 
-    const candidates = [
-        data?.choices?.[0]?.message?.content,
-        data?.choices?.[0]?.text,
-        data?.choices?.[0]?.delta?.content,
+    const msg = data?.choices?.[0]?.message;
+    if (msg && typeof msg === 'object') {
+        const contentTxt = extractMessageContentText(msg.content);
+        if (contentTxt) pieces.push(contentTxt);
+        if (typeof msg.reasoning_content === 'string' && msg.reasoning_content) pieces.push(msg.reasoning_content);
+        if (typeof msg.reasoning === 'string' && msg.reasoning) pieces.push(msg.reasoning);
+        const tcTxt = extractToolCallsText(msg.tool_calls);
+        if (tcTxt) pieces.push(tcTxt);
+    }
+
+    const delta = data?.choices?.[0]?.delta;
+    if (delta && typeof delta === 'object') {
+        const contentTxt = extractMessageContentText(delta.content);
+        if (contentTxt) pieces.push(contentTxt);
+        if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) pieces.push(delta.reasoning_content);
+        if (typeof delta.reasoning === 'string' && delta.reasoning) pieces.push(delta.reasoning);
+        const tcTxt = extractToolCallsText(delta.tool_calls);
+        if (tcTxt) pieces.push(tcTxt);
+    }
+
+    if (typeof data?.choices?.[0]?.text === 'string' && data.choices[0].text) {
+        pieces.push(data.choices[0].text);
+    }
+
+    if (pieces.length > 0) return pieces.join('\n');
+
+    // Anthropic / Gemini / Ollama / 通用兜底
+    if (Array.isArray(data?.content)) {
+        const anthropicTxt = data.content.map(block => {
+            if (typeof block === 'string') return block;
+            if (typeof block?.text === 'string') return block.text;
+            if (typeof block?.thinking === 'string') return block.thinking;
+            if (block?.input && typeof block.input === 'object') {
+                try { return JSON.stringify(block.input); } catch (_) { return ''; }
+            }
+            return '';
+        }).join('');
+        if (anthropicTxt.trim()) return anthropicTxt;
+    }
+
+    const gemParts = data?.candidates?.[0]?.content?.parts;
+    if (Array.isArray(gemParts)) {
+        const gemTxt = gemParts.map(p => {
+            if (typeof p?.text === 'string') return p.text;
+            if (p?.functionCall) {
+                try { return JSON.stringify(p.functionCall); } catch (_) { return ''; }
+            }
+            return '';
+        }).join('');
+        if (gemTxt.trim()) return gemTxt;
+    }
+
+    const fallbacks = [
         data?.message?.content,
-        data?.content?.[0]?.text,
         data?.content,
-        data?.candidates?.[0]?.content?.parts?.[0]?.text,
-        data?.candidates?.[0]?.content?.parts?.map(p => p?.text || '').join(''),
         data?.output_text,
         data?.response,
         data?.text,
     ];
-
-    for (const c of candidates) {
+    for (const c of fallbacks) {
         if (typeof c === 'string' && c.trim()) return c;
-        if (Array.isArray(c)) {
-            const joined = c.map(x => (typeof x === 'string' ? x : '')).join('');
-            if (joined.trim()) return joined;
-        }
     }
     return '';
+}
+
+/**
+ * 提取单帧 SSE 流式增量文本（正文 + 思考链 + 工具调用参数）
+ */
+function extractStreamChunkText(parsed) {
+    if (!parsed || typeof parsed !== 'object') return '';
+    let out = '';
+
+    const choice = parsed.choices?.[0];
+    if (choice) {
+        const d = choice.delta;
+        if (d && typeof d === 'object') {
+            if (typeof d.content === 'string') out += d.content;
+            if (typeof d.reasoning_content === 'string') out += d.reasoning_content;
+            if (typeof d.reasoning === 'string') out += d.reasoning;
+            if (Array.isArray(d.tool_calls)) out += extractToolCallsText(d.tool_calls);
+        }
+        if (typeof choice.text === 'string') out += choice.text;
+    }
+
+    // Anthropic SSE: content_block_delta
+    if (parsed.delta && typeof parsed.delta === 'object') {
+        if (typeof parsed.delta.text === 'string') out += parsed.delta.text;
+        if (typeof parsed.delta.thinking === 'string') out += parsed.delta.thinking;
+        if (typeof parsed.delta.partial_json === 'string') out += parsed.delta.partial_json;
+    } else if (typeof parsed.delta === 'string') {
+        out += parsed.delta;
+    }
+
+    // Gemini SSE
+    const gemParts = parsed.candidates?.[0]?.content?.parts;
+    if (Array.isArray(gemParts)) {
+        for (const p of gemParts) {
+            if (typeof p?.text === 'string') out += p.text;
+            else if (p?.functionCall) {
+                try { out += JSON.stringify(p.functionCall); } catch (_) {}
+            }
+        }
+    }
+
+    return out;
 }
 
 /**
@@ -549,8 +697,8 @@ function classifyRequest(stack, url, reqBodyParsed, isStream, modelName) {
     const u = (url || '').toLowerCase();
     const m = (modelName || '').toLowerCase();
 
-    // 1. 语音合成 (TTS)
-    if (m.includes('tts') || m.includes('mimo') || m.includes('voice') || m.includes('speech') || u.includes('/audio/') || u.includes('/tts')) {
+    // 1. 语音合成 (TTS) — 避免把 mimo-v2.6-pro 等对话大模型误判为 TTS
+    if (isTtsModelName(m) || u.includes('/audio/') || u.includes('/tts') || u.includes('xiaomimimo.com')) {
         return { category: 'tts', caller: '语音合成' };
     }
 
@@ -707,11 +855,12 @@ function installFetchHook() {
                     if (detectedModel) trackerItem.model = detectedModel;
                     trackerItem.is_stream = !!parsedReq.stream;
 
-                    // 估算输入 Token（覆盖对话、单句、批量向量、Rerank、原生向量）
+                    // 估算输入 Token（覆盖对话、多模态数组、单句、批量向量、Rerank、原生向量）
                     if (Array.isArray(parsedReq.messages)) {
                         let combinedText = '';
                         for (const m of parsedReq.messages) {
-                            if (typeof m.content === 'string') combinedText += m.content + '\n';
+                            const txt = extractMessageContentText(m?.content);
+                            if (txt) combinedText += txt + '\n';
                         }
                         trackerItem.prompt_tokens = estimateTokens(combinedText);
                     } else if (typeof parsedReq.prompt === 'string') {
@@ -792,16 +941,16 @@ function installFetchHook() {
                                 trackerItem.model = respModel;
                             }
 
-                            let hitUsage = false;
+                            let completionHit = false;
                             if (data && typeof data === 'object') {
-                                hitUsage = applyUsageFrom(trackerItem, data.usage)
-                                    || applyUsageFrom(trackerItem, data.usageMetadata)
-                                    || applyUsageFrom(trackerItem, data.usage_metadata)
-                                    || applyUsageFrom(trackerItem, data); // 很多向量接口 (Ollama) 直接将 prompt_eval_count 放在根级
+                                for (const uObj of [data.usage, data.usageMetadata, data.usage_metadata, data]) {
+                                    const r = applyUsageFrom(trackerItem, uObj);
+                                    if (r.completionHit) completionHit = true;
+                                }
                             }
 
-                            // 仅对非向量生成类接口兜底提取输出文本
-                            if (!hitUsage && trackerItem.category !== 'vectors') {
+                            // 仅对非向量生成类接口兜底提取输出文本（正文 + 思考 + 工具调用）
+                            if (!completionHit && trackerItem.category !== 'vectors') {
                                 const outText = extractOutputText(data);
                                 if (outText) trackerItem.completion_tokens = estimateTokens(outText);
                             }
@@ -823,7 +972,59 @@ function installFetchHook() {
         return response;
     };
 
-    console.log('[OmniTracker] 自由悬浮与全域向量拦截器已就绪 (v1.6.0)');
+    console.log('[OmniTracker] 自由悬浮与全域向量拦截器已就绪 (v1.6.1)');
+}
+
+/**
+ * 外部插件事件上报桥接（供走隐藏 iframe / 独立通道的扩展如 MiMo TTS 上报用量）
+ */
+function handleExternalUsage(detail) {
+    if (!detail || typeof detail !== 'object') return;
+    try {
+        const url = String(detail.url || '');
+        const model = String(detail.model || '').trim() || extractModelName(detail, url) || 'Unknown';
+        const fallbackCls = classifyRequest('', url, detail, !!detail.is_stream, model);
+
+        const trackerItem = {
+            url,
+            model,
+            prompt_tokens: Math.max(0, parseInt(detail.prompt_tokens) || 0),
+            completion_tokens: Math.max(0, parseInt(detail.completion_tokens) || 0),
+            category: detail.category || fallbackCls.category,
+            caller: detail.caller || fallbackCls.caller,
+            is_stream: !!detail.is_stream,
+            duration_ms: Math.max(0, Math.round(Number(detail.duration_ms) || 0)),
+        };
+
+        let promptHit = trackerItem.prompt_tokens > 0;
+        let completionHit = trackerItem.completion_tokens > 0;
+
+        if (detail.usage && typeof detail.usage === 'object') {
+            const r = applyUsageFrom(trackerItem, detail.usage);
+            if (r.promptHit) promptHit = true;
+            if (r.completionHit) completionHit = true;
+        }
+
+        if (!promptHit && typeof detail.input_text === 'string' && detail.input_text.trim()) {
+            trackerItem.prompt_tokens = estimateTokens(detail.input_text);
+        }
+        if (!completionHit && typeof detail.output_text === 'string' && detail.output_text.trim()) {
+            trackerItem.completion_tokens = estimateTokens(detail.output_text);
+        }
+
+        triggerTopBarPulse();
+        recordApiUsage(trackerItem);
+    } catch (err) {
+        console.warn('[OmniTracker] External usage report error:', err);
+    }
+}
+
+function installExternalUsageBridge() {
+    if (typeof window === 'undefined') return;
+    window.__omniTrackExternalUsage = handleExternalUsage;
+    window.addEventListener('omni-tracker:record', (evt) => {
+        handleExternalUsage(evt?.detail);
+    });
 }
 
 async function consumeStreamForMetrics(stream, trackerItem, startTime) {
@@ -832,6 +1033,31 @@ async function consumeStreamForMetrics(stream, trackerItem, startTime) {
     let buffer = '';
     let accumulatedText = '';
     let officialUsage = null;
+
+    const processLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const dataStr = trimmed.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') return;
+
+        try {
+            const parsed = JSON.parse(dataStr);
+
+            if ((!trackerItem.model || trackerItem.model === 'Unknown') && typeof parsed.model === 'string' && parsed.model.trim()) {
+                trackerItem.model = parsed.model.trim();
+            }
+
+            const uObj = parsed.usage || parsed.usageMetadata || parsed.usage_metadata || parsed.message?.usage;
+            if (uObj && typeof uObj === 'object') {
+                officialUsage = mergeUsageObject(officialUsage, uObj);
+            }
+
+            const chunk = extractStreamChunkText(parsed);
+            if (chunk) {
+                accumulatedText += chunk;
+            }
+        } catch (_) {}
+    };
 
     try {
         while (true) {
@@ -843,42 +1069,25 @@ async function consumeStreamForMetrics(stream, trackerItem, startTime) {
             buffer = lines.pop();
 
             for (const line of lines) {
-                const trimmed = line.trim();
-                if (!trimmed.startsWith('data:')) continue;
-                const dataStr = trimmed.slice(5).trim();
-                if (dataStr === '[DONE]') continue;
-
-                try {
-                    const parsed = JSON.parse(dataStr);
-
-                    if ((!trackerItem.model || trackerItem.model === 'Unknown') && typeof parsed.model === 'string' && parsed.model.trim()) {
-                        trackerItem.model = parsed.model.trim();
-                    }
-
-                    if (parsed.usage) officialUsage = parsed.usage;
-                    else if (parsed.usageMetadata) officialUsage = parsed.usageMetadata;
-                    else if (parsed.usage_metadata) officialUsage = parsed.usage_metadata;
-
-                    const chunk = parsed.choices?.[0]?.delta?.content
-                        || parsed.choices?.[0]?.text
-                        || parsed.delta
-                        || parsed.candidates?.[0]?.content?.parts?.[0]?.text
-                        || parsed.candidates?.[0]?.content?.parts?.map(p => p?.text || '').join('');
-                    if (typeof chunk === 'string' && chunk) {
-                        accumulatedText += chunk;
-                    }
-                } catch (_) {}
+                processLine(line);
+            }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+            for (const line of buffer.split('\n')) {
+                processLine(line);
             }
         }
     } catch (e) {
     } finally {
         trackerItem.duration_ms = Math.round(performance.now() - startTime);
 
-        let usageHit = false;
+        let completionHit = false;
         if (officialUsage) {
-            usageHit = applyUsageFrom(trackerItem, officialUsage);
+            const r = applyUsageFrom(trackerItem, officialUsage);
+            completionHit = r.completionHit;
         }
-        if (!usageHit && trackerItem.category !== 'vectors') {
+        if (!completionHit && trackerItem.category !== 'vectors' && accumulatedText) {
             trackerItem.completion_tokens = estimateTokens(accumulatedText);
         }
 
@@ -1197,7 +1406,7 @@ function renderDashboardUI(activeTab) {
                     <div class="omni-category-card" style="padding:12px 14px; margin-bottom:12px;">
                         <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px;">
                             <span style="font-weight:800; color:#38bdf8; font-size:14px; word-break:break-all;">
-                                <i class="fa-solid fa-microchip" style="margin-right:6px; color:#34d399;"></i>${m}
+                                <i class="fa-solid fa-microchip" style="margin-right:6px; color:#34d399;"></i>${escapeHtml(m)}
                             </span>
                             <span style="color:#34d399; font-weight:800; font-size:14px; white-space:nowrap;">${formatTokens(data.total_tokens)}</span>
                         </div>
@@ -1358,12 +1567,14 @@ function renderDashboardUI(activeTab) {
         let rowsHtml = '';
         for (const log of logs) {
             const catMeta = CATEGORY_MAP[log.category] || { label: log.category, color: '#8b5cf6' };
+            const safeModel = escapeHtml(log.model || '-');
+            const safeCaller = escapeHtml(log.caller || '-');
             rowsHtml += `
                 <tr>
-                    <td style="color:#94a3b8;">${log.time}</td>
-                    <td><span class="omni-badge omni-badge-${log.category || 'scripts'}">${catMeta.label}</span></td>
-                    <td style="color:#f8fafc; font-weight:600; max-width:130px; overflow:hidden; text-overflow:ellipsis;">${log.caller || '-'}</td>
-                    <td style="color:#38bdf8; max-width:150px; overflow:hidden; text-overflow:ellipsis;" title="${log.model}">${log.model || '-'}</td>
+                    <td style="color:#94a3b8;">${escapeHtml(log.time)}</td>
+                    <td><span class="omni-badge omni-badge-${escapeHtml(log.category || 'scripts')}">${escapeHtml(catMeta.label)}</span></td>
+                    <td style="color:#f8fafc; font-weight:600; max-width:130px; overflow:hidden; text-overflow:ellipsis;">${safeCaller}</td>
+                    <td style="color:#38bdf8; max-width:150px; overflow:hidden; text-overflow:ellipsis;" title="${safeModel}">${safeModel}</td>
                     <td>${formatTokens(log.prompt_tokens)}</td>
                     <td>${formatTokens(log.completion_tokens)}</td>
                     <td style="font-weight:700; color:#34d399;">${formatTokens(log.total_tokens)}</td>
@@ -1486,8 +1697,7 @@ function renderDashboardUI(activeTab) {
             let estimatedWater = 0;
             const bm = settings.byModel || {};
             for (const [m, v] of Object.entries(bm)) {
-                const ml = m.toLowerCase();
-                if (ml.includes('tts') || ml.includes('mimo') || ml.includes('embed') || ml.includes('rerank') || ml.includes('bge') || v.byCategory?.vectors) continue;
+                if (isTtsModelName(m) || isVectorModelEntry(m, v)) continue;
                 const c = v.completion_tokens || 0;
                 const p = v.prompt_tokens || 0;
                 if (c === 0 && p > 0) estimatedWater += p;
@@ -1573,6 +1783,7 @@ function renderDashboardUI(activeTab) {
 (function () {
     loadSettings();
     installFetchHook();
+    installExternalUsageBridge();
 
     if (document.readyState === 'complete' || document.readyState === 'interactive') {
         setTimeout(tryMountUI, 100);
